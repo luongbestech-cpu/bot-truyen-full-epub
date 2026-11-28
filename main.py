@@ -1,3 +1,4 @@
+import html
 import os
 import re
 import time
@@ -55,6 +56,27 @@ def get_soup(url: str):
         log(f"❌ Lỗi tải {url}: {e}")
     return None
 
+def clean_chapter_html(raw_html: str) -> str:
+    soup = BeautifulSoup(raw_html, "lxml")
+
+    for tag in soup.find_all(["script", "style", "iframe", "ins", "button", "form", "noscript", "svg", "canvas"]):
+        tag.decompose()
+
+    # Bỏ các thẻ phức tạp dễ gây lỗi reflowable trên Kindle nhưng giữ chữ bên trong
+    for tag in soup.find_all(["table", "pre", "blockquote"]):
+        tag.unwrap()
+
+    # Xóa mọi thuộc tính (class, style, id, data-*) để tránh xung đột layout Kindle
+    for tag in soup.find_all(True):
+        tag.attrs = {}
+
+    body = soup.body
+    inner = "".join(str(child) for child in body.children) if body else str(soup)
+
+    # Xóa ký tự điều khiển lạ gây lỗi XML/XHTML
+    inner = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", inner)
+    return inner.strip()
+
 def download_chapter(url: str):
     soup = get_soup(url)
     if not soup:
@@ -73,7 +95,8 @@ def download_chapter(url: str):
     for tag in content.find_all(["script", "style", "div", "ins", "iframe", "button"]):
         tag.decompose()
 
-    return str(content)
+    cleaned = clean_chapter_html(str(content))
+    return cleaned if cleaned else None
 
 def extract_author(soup: BeautifulSoup) -> str:
     author_el = (
@@ -128,7 +151,6 @@ def extract_cover_url(soup: BeautifulSoup) -> str | None:
     return None
 
 def fetch_cover_bytes(cover_url: str, referer_url: str):
-    # Thử dùng cloudscraper trước
     try:
         resp = scraper.get(cover_url, headers={"Referer": referer_url}, timeout=20)
         ctype = resp.headers.get("Content-Type", "").lower()
@@ -143,7 +165,6 @@ def fetch_cover_bytes(cover_url: str, referer_url: str):
     except Exception as e:
         log(f"⚠️ Scraper lỗi khi tải ảnh: {e}")
 
-    # Fallback sang requests thường với header trình duyệt
     try:
         headers = {
             "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
@@ -183,7 +204,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await status.edit_text("❌ Không thể kết nối tới trang truyện. Web có thể đang chặn hoặc sai link.")
         return
 
-    # Lấy tên truyện
     title_el = (
         main_soup.select_one("h1")
         or main_soup.select_one(".title")
@@ -211,7 +231,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     base_domain = f"{parsed_url.scheme}://{parsed_url.netloc}"
     story_path = parsed_url.path.rstrip('/')
 
-    # Quét phân trang
     links = []
     current_page_url = story_url
     page_num = 1
@@ -276,11 +295,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     book = epub.EpubBook()
     book.set_identifier('truyen_' + re.sub(r'\W+', '', title))
-    book.set_title(title)
+    book.set_title(html.escape(title))
     book.set_language('vi')
     book.add_author(author)
 
-    # Tải và gắn ảnh bìa vào EPUB
     has_cover = False
     if full_cover_url:
         img_bytes, ctype = fetch_cover_bytes(full_cover_url, story_url)
@@ -302,10 +320,22 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     success_count = 0
 
     for i, item in enumerate(links):
-        content = download_chapter(item['url'])
-        if content:
-            chap = epub.EpubHtml(title=item['name'], file_name=f"chap_{i+1}.xhtml")
-            chap.content = f"<h2>{item['name']}</h2>{content}"
+        clean_body = download_chapter(item['url'])
+        if clean_body:
+            safe_chap_title = html.escape(item['name'])
+            chap = epub.EpubHtml(
+                title=item['name'],
+                file_name=f"chap_{i+1}.xhtml",
+                lang="vi"
+            )
+            chap.content = (
+                f'<?xml version="1.0" encoding="utf-8"?>'
+                f'<!DOCTYPE html>'
+                f'<html xmlns="http://www.w3.org/1999/xhtml" lang="vi">'
+                f"<head><title>{safe_chap_title}</title></head>"
+                f"<body><h2>{safe_chap_title}</h2>{clean_body}</body>"
+                f"</html>"
+            )
             book.add_item(chap)
             chapters_list.append(chap)
             success_count += 1
