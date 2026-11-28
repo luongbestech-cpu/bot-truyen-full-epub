@@ -57,25 +57,33 @@ def get_soup(url: str):
     return None
 
 def clean_chapter_html(raw_html: str) -> str:
-    soup = BeautifulSoup(raw_html, "lxml")
+    soup = BeautifulSoup(raw_html, "html.parser")
 
-    for tag in soup.find_all(["script", "style", "iframe", "ins", "button", "form", "noscript", "svg", "canvas"]):
+    for tag in soup.find_all([
+        "script", "style", "iframe", "ins", "button",
+        "form", "noscript", "svg", "canvas", "img", "a"
+    ]):
         tag.decompose()
 
-    # Bỏ các thẻ phức tạp dễ gây lỗi reflowable trên Kindle nhưng giữ chữ bên trong
-    for tag in soup.find_all(["table", "pre", "blockquote"]):
+    for tag in soup.find_all(["div", "span", "font", "table", "pre", "blockquote", "center"]):
         tag.unwrap()
 
-    # Xóa mọi thuộc tính (class, style, id, data-*) để tránh xung đột layout Kindle
     for tag in soup.find_all(True):
         tag.attrs = {}
 
-    body = soup.body
-    inner = "".join(str(child) for child in body.children) if body else str(soup)
+    text_or_html = str(soup)
+    # Xóa ký tự điều khiển không hợp lệ trong XML 1.0
+    text_or_html = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text_or_html)
+    unescaped = html.unescape(text_or_html).strip()
+    if not unescaped:
+        return ""
 
-    # Xóa ký tự điều khiển lạ gây lỗi XML/XHTML
-    inner = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", inner)
-    return inner.strip()
+    # Nếu chưa có thẻ <p>, tách dòng và bọc từng đoạn bằng <p>
+    if "<p>" not in unescaped.lower():
+        lines = [ln.strip() for ln in re.split(r"<br\s*/?>|\n+", unescaped) if ln.strip()]
+        return "".join(f"<p>{html.escape(ln)}</p>" for ln in lines)
+
+    return unescaped
 
 def download_chapter(url: str):
     soup = get_soup(url)
@@ -295,7 +303,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     book = epub.EpubBook()
     book.set_identifier('truyen_' + re.sub(r'\W+', '', title))
-    book.set_title(html.escape(title))
+    book.set_title(title)
     book.set_language('vi')
     book.add_author(author)
 
@@ -320,22 +328,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     success_count = 0
 
     for i, item in enumerate(links):
-        clean_body = download_chapter(item['url'])
-        if clean_body:
-            safe_chap_title = html.escape(item['name'])
+        body_html = download_chapter(item['url'])
+        if body_html:
             chap = epub.EpubHtml(
                 title=item['name'],
                 file_name=f"chap_{i+1}.xhtml",
                 lang="vi"
             )
-            chap.content = (
-                f'<?xml version="1.0" encoding="utf-8"?>'
-                f'<!DOCTYPE html>'
-                f'<html xmlns="http://www.w3.org/1999/xhtml" lang="vi">'
-                f"<head><title>{safe_chap_title}</title></head>"
-                f"<body><h2>{safe_chap_title}</h2>{clean_body}</body>"
-                f"</html>"
-            )
+            chap.content = f"<h2>{html.escape(item['name'])}</h2>{body_html}"
             book.add_item(chap)
             chapters_list.append(chap)
             success_count += 1
