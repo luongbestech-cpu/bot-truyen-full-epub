@@ -3,12 +3,15 @@ import os
 import re
 import time
 import threading
+from io import BytesIO
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, urljoin
+
 import requests
 import cloudscraper
 from bs4 import BeautifulSoup
 from ebooklib import epub
+from PIL import Image, ImageOps
 from telegram import Update
 from telegram.ext import Application, ContextTypes, MessageHandler, filters
 
@@ -22,13 +25,20 @@ class SimpleHTTPRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write("Bot TruyenFull & Multi-Site đang hoạt động!".encode('utf-8'))
 
+    def do_HEAD(self):
+        self.send_response(200)
+        self.send_header('Content-type', 'text/html; charset=utf-8')
+        self.end_headers()
+
     def log_message(self, format, *args):
         return
+
 
 def run_web_server():
     port = int(os.environ.get("PORT", 10000))
     server = HTTPServer(('0.0.0.0', port), SimpleHTTPRequestHandler)
     server.serve_forever()
+
 
 # ============================================================
 # CẤU HÌNH BOT & CHỐNG TƯỜNG LỬA (CLOUDSCRAPER)
@@ -43,8 +53,10 @@ scraper = cloudscraper.create_scraper(
     }
 )
 
+
 def log(msg: str):
     print(msg, flush=True)
+
 
 def get_soup(url: str):
     try:
@@ -55,6 +67,7 @@ def get_soup(url: str):
     except Exception as e:
         log(f"❌ Lỗi tải {url}: {e}")
     return None
+
 
 def clean_chapter_html(raw_html: str) -> str:
     soup = BeautifulSoup(raw_html, "html.parser")
@@ -85,6 +98,7 @@ def clean_chapter_html(raw_html: str) -> str:
 
     return unescaped
 
+
 def download_chapter(url: str):
     soup = get_soup(url)
     if not soup:
@@ -106,6 +120,7 @@ def download_chapter(url: str):
     cleaned = clean_chapter_html(str(content))
     return cleaned if cleaned else None
 
+
 def extract_author(soup: BeautifulSoup) -> str:
     author_el = (
         soup.select_one("[itemprop='author']")
@@ -120,6 +135,7 @@ def extract_author(soup: BeautifulSoup) -> str:
         if text:
             return text
     return "Không rõ tác giả"
+
 
 def extract_cover_url(soup: BeautifulSoup) -> str | None:
     img_tag = (
@@ -158,6 +174,7 @@ def extract_cover_url(soup: BeautifulSoup) -> str | None:
 
     return None
 
+
 def fetch_cover_bytes(cover_url: str, referer_url: str):
     try:
         resp = scraper.get(cover_url, headers={"Referer": referer_url}, timeout=20)
@@ -193,6 +210,41 @@ def fetch_cover_bytes(cover_url: str, referer_url: str):
         log(f"⚠️ Requests lỗi khi tải ảnh: {e}")
 
     return None, ""
+
+
+def convert_cover_to_jpeg(image_bytes: bytes):
+    """
+    Chuyển ảnh bìa bất kể định dạng đầu vào (WebP/PNG/JPEG...) thành JPEG.
+    Nền trắng được dùng cho ảnh có vùng trong suốt để tránh nền đen trên Kindle.
+    """
+    try:
+        with Image.open(BytesIO(image_bytes)) as source:
+            image = ImageOps.exif_transpose(source)
+            image.load()
+
+            # JPEG không hỗ trợ alpha; ghép ảnh trong suốt lên nền trắng.
+            if image.mode in ("RGBA", "LA") or (
+                image.mode == "P" and "transparency" in image.info
+            ):
+                rgba = image.convert("RGBA")
+                background = Image.new("RGB", rgba.size, (255, 255, 255))
+                background.paste(rgba, mask=rgba.getchannel("A"))
+                image = background
+            else:
+                image = image.convert("RGB")
+
+            output = BytesIO()
+            image.save(output, format="JPEG", quality=90, optimize=True)
+            jpeg_bytes = output.getvalue()
+
+            if not jpeg_bytes:
+                raise ValueError("Ảnh JPEG sau chuyển đổi bị rỗng")
+
+            return jpeg_bytes
+    except Exception as e:
+        log(f"❌ Không thể chuyển ảnh bìa sang JPEG: {e}")
+        return None
+
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.message.text:
@@ -311,18 +363,18 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if full_cover_url:
         img_bytes, ctype = fetch_cover_bytes(full_cover_url, story_url)
         if img_bytes:
-            try:
-                if "png" in ctype:
-                    ext = ".png"
-                elif "webp" in ctype:
-                    ext = ".webp"
-                else:
-                    ext = ".jpg"
-                book.set_cover(f"cover{ext}", img_bytes)
-                has_cover = True
-                log(f"✅ Đã gắn ảnh bìa thành công ({len(img_bytes)} bytes, {ext})")
-            except Exception as e:
-                log(f"❌ Lỗi khi set_cover: {e}")
+            jpeg_bytes = convert_cover_to_jpeg(img_bytes)
+            if jpeg_bytes:
+                try:
+                    # Luôn nhúng ảnh bìa JPEG để tương thích Send to Kindle.
+                    book.set_cover("cover.jpg", jpeg_bytes)
+                    has_cover = True
+                    log(
+                        f"✅ Đã chuyển và gắn ảnh bìa JPEG thành công "
+                        f"({len(img_bytes)} bytes đầu vào, {len(jpeg_bytes)} bytes JPEG)"
+                    )
+                except Exception as e:
+                    log(f"❌ Lỗi khi set_cover: {e}")
 
     chapters_list = []
     success_count = 0
@@ -344,7 +396,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pct = int(((i + 1) / len(links)) * 100)
             try:
                 await status.edit_text(f"📚 {title}\n⏳ Đang tải: {pct}%\n({i+1}/{len(links)})")
-            except:
+            except Exception:
                 pass
         time.sleep(0.2)
 
@@ -362,28 +414,33 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     file_name = f"{safe_title}.epub"
     epub.write_epub(file_name, book)
 
-    cover_status = "Ảnh bìa & Mục lục đầy đủ!" if has_cover else "Mục lục đầy đủ (không lấy được ảnh bìa)"
+    cover_status = "Ảnh bìa JPEG & Mục lục đầy đủ!" if has_cover else "Mục lục đầy đủ (không lấy được ảnh bìa)"
 
     await status.edit_text("⬆️ Đang gửi file EPUB qua Telegram...")
-    with open(file_name, "rb") as f:
-        await update.message.reply_document(
-            document=f,
-            caption=f"✅ Xong: {title}\n✍️ Tác giả: {author}\n📖 {success_count}/{len(links)} chương chuẩn xác + {cover_status}"
-        )
+    try:
+        with open(file_name, "rb") as f:
+            await update.message.reply_document(
+                document=f,
+                caption=f"✅ Xong: {title}\n✍️ Tác giả: {author}\n📖 {success_count}/{len(links)} chương chuẩn xác + {cover_status}"
+            )
+    finally:
+        await status.delete()
+        if os.path.exists(file_name):
+            os.remove(file_name)
 
-    await status.delete()
-    if os.path.exists(file_name):
-        os.remove(file_name)
 
 def main():
     threading.Thread(target=run_web_server, daemon=True).start()
+
     if not BOT_TOKEN:
         log("❌ Thiếu BOT_TOKEN!")
         return
+
     log("🚀 Bot đang khởi động polling...")
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.run_polling(drop_pending_updates=True)
+
 
 if __name__ == "__main__":
     main()
